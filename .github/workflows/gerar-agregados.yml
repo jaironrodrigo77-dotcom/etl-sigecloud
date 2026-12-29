@@ -1,0 +1,68 @@
+# Gera dados/agregados.json (só agregados comerciais, sem dados pessoais)
+# depois do workflow atual que atualiza os CSVs. Não altera a origem
+# SigeCloud, não toca nos CSVs que o Power BI consome.
+#
+# Secrets necessários (Settings -> Secrets and variables -> Actions):
+#   CSMIX_EMPORIO_MIX_VENDEDOR  vendedor do Empório Mix na base
+#   CSMIX_SALT_CLIENTES         texto aleatório longo p/ hash de ClienteID
+# A configuração é montada só dentro do runner; nada sensível é commitado.
+
+name: Gerar agregados CS MIX
+
+on:
+  workflow_run:
+    workflows: ["Atualizar CSV Power BI"]
+    types: [completed]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gerar-agregados
+  cancel-in-progress: false
+
+jobs:
+  agregados:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do repositório ETL
+        uses: actions/checkout@v4
+        with:
+          ref: master
+
+      - name: Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Montar configuração a partir dos secrets
+        env:
+          EMPORIO_MIX_VENDEDOR: ${{ secrets.CSMIX_EMPORIO_MIX_VENDEDOR }}
+          SALT_CLIENTES: ${{ secrets.CSMIX_SALT_CLIENTES }}
+        run: |
+          if [ -z "$EMPORIO_MIX_VENDEDOR" ] || [ -z "$SALT_CLIENTES" ]; then
+            echo "::error::Secrets CSMIX_EMPORIO_MIX_VENDEDOR e CSMIX_SALT_CLIENTES precisam ser criados em Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          node -e "const fs=require('fs');fs.writeFileSync(process.env.RUNNER_TEMP+'/agregados-config.json',JSON.stringify({pdvPorVendedor:{[process.env.EMPORIO_MIX_VENDEDOR]:'emporio-mix'},saltClientes:process.env.SALT_CLIENTES}))"
+
+      - name: Gerar dados/agregados.json (só agregados, sem dados pessoais)
+        run: >
+          node agregados/gerar-agregados.mjs
+          --dados ./dados
+          --saida ./dados/agregados.json
+          --config "$RUNNER_TEMP/agregados-config.json"
+
+      - name: Commitar se mudou
+        run: |
+          if git diff --quiet -- dados/agregados.json && [ -z "$(git status --porcelain -- dados/agregados.json)" ]; then
+            echo "agregados.json sem mudança"
+            exit 0
+          fi
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add dados/agregados.json
+          git commit -m "Atualiza agregados CS MIX"
+          git push
